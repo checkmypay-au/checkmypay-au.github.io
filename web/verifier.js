@@ -4,7 +4,7 @@
 // Aucun mot technique à l'écran : ni nom de fichier, ni code, ni message interne (seulement des phrases de TEXTES).
 import * as pdfjs from './pdfjs/pdf.mjs';
 import { lireFichePage, estPdf } from '../src/fiche_page_pur.js';
-import { lireHumanforceAvec } from '../src/humanforce_pur.js';
+import { lireHumanforceAvec, joursDeLaListeAvec } from '../src/humanforce_pur.js';
 import {
   TEXTES, MENTION, LANGUES, appliquerVraiesHeures, synthese, codeErreur, remplir, libelleNiveau,
   preparer, calculerPage, niveauxDuCalcul, cartesRefusees,
@@ -807,6 +807,8 @@ async function verifier() {
     const ajouts = jours.filter(ajoutRempli);
     if (sansHumanforce && !ajouts.length) throw Object.assign(new Error('service'), { code: 'manque_service' });
     const hf = sansHumanforce ? [] : lireHumanforceAvec(texteHf, gabaritHf);
+    // Jours couverts par la liste (S134) : une semaine qui en dépasse n'est pas comptée.
+    const joursHf = sansHumanforce ? [] : joursDeLaListeAvec(texteHf, gabaritHf);
     // Heures de pause indiquées : vérifiées (pendant le service) puis passées au moteur ; vides → comme avant.
     // Calcul : src/collegues_pur.js (calculerPage), le même code que la comparaison sur vraies fiches.
     const lesQui = quiEffectif();
@@ -820,7 +822,7 @@ async function verifier() {
     const { services } = prep;
     window.__rapport = rapport; // lu par les tests (comparaison avec l'appli Node)
     etat.resultat = {
-      syn: synthese(rapport, services),
+      syn: synthese(rapport, services, joursHf),
       // Services ajoutés ou corrigés à la main : marqués dans le résultat et le résumé.
       contexte: {
         classification: niveauxDuCalcul(prep), date_effet: regles.date_effet, refusees: prep.refusees,
@@ -828,8 +830,8 @@ async function verifier() {
       },
       exemple: etat.modeExemple,
       // Explications seulement pour les semaines vraiment vérifiées (jamais pour une semaine sans montant).
-      pauses: effetsPauses(services, reglesAu, lesQui.etat, semainesComptees(synthese(rapport, services))),
-      minuit: alertesMinuit(services, reglesAu, lesQui.etat, semainesComptees(synthese(rapport, services))),
+      pauses: effetsPauses(services, reglesAu, lesQui.etat, semainesComptees(synthese(rapport, services, joursHf))),
+      minuit: alertesMinuit(services, reglesAu, lesQui.etat, semainesComptees(synthese(rapport, services, joursHf))),
     };
     sortie.dataset.etat = 'fini';
   } catch (e) {

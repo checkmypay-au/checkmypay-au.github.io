@@ -268,11 +268,115 @@ function controlerFiche(s, { profil, params, correspondance }, constats) {
   }
 }
 
+const enMinutes = (heures) => Math.round(heures * 60);
+
 /**
- * semaines : [{ semaine, regles, services, du, paye, fiche }] triées.
- * Retourne { semaines, fenetres, constats }.
+ * Rattrapage de jour férié (S134, règle générale, aucune date) : cherche, après une 1re analyse, une fenêtre L où
+ * des heures de férié sont payées EN TROP (e minutes, aucun férié de sa période ne les explique) avec EXACTEMENT
+ * e minutes manquantes dans une catégorie r, et une fenêtre plus ancienne E dont le constat « férié payé au taux
+ * normal » porte sur e minutes avec r comme catégorie de repli.
+ * Un seul E possible → lien ; sinon (aucun, plusieurs, heures différentes) → « rattrapage possible ».
  */
-export function rapprocher(semaines, contexte) {
+function chercherRattrapages(rapport) {
+  const liens = [];
+  const possibles = [];
+  const requal = rapport.constats.filter((c) => /_paye_taux_ordinaire$/.test(c.type));
+  const recents = [];
+  for (const w of rapport.fenetres) {
+    for (const [catF, v] of Object.entries(w.categories)) {
+      const e = -v.ecart_minutes;
+      if (e <= 0) continue;
+      const avant = requal.filter((c) => c.categorie === catF && c.semaines.at(-1) < w.semaines[0]);
+      if (!avant.length) continue; // rien d'ancien sous-payé : simple trop-payé, rien à relier
+      const candidats = avant.filter((c) => enHeures(e) === c.heures && w.categories[c.categorie_repli]?.ecart_minutes === e);
+      recents.push({ w, catF, e, avant, candidats });
+    }
+  }
+  // Unicité des DEUX côtés : un ancien constat qui convient à plusieurs fiches récentes n'est relié à aucune.
+  const usages = new Map();
+  for (const r of recents) for (const c of r.candidats) usages.set(c, (usages.get(c) ?? 0) + 1);
+  for (const { w, catF, e, avant, candidats } of recents) {
+    if (candidats.length === 1 && usages.get(candidats[0]) === 1) {
+      liens.push({ catF, repli: candidats[0].categorie_repli, minutes: e, ancien: candidats[0], recent: w.semaines });
+    } else {
+      possibles.push({
+        type: 'rattrapage_possible',
+        categorie: catF,
+        semaine: w.semaines[0],
+        semaines: w.semaines,
+        semaines_possibles: avant.map((c) => c.semaines[0]),
+        heures: enHeures(e),
+        montant: null,
+      });
+    }
+  }
+  return { liens, possibles };
+}
+
+/** Semaine d'une fenêtre où le payé dépasse le plus le dû dans la catégorie c (celle qui porte la ligne). */
+function semainePortant(semaines, ids, c) {
+  const exces = (s) => (s.paye[c]?.minutes ?? 0) - (s.du[c]?.minutes ?? 0);
+  return semaines.filter((s) => ids.includes(s.semaine) && s.fiche && (s.paye[c]?.minutes ?? 0) > 0)
+    .sort((a, b) => exces(b) - exces(a))[0] ?? null;
+}
+
+/** Part (minutes, cents) d'une ligne payée, au prorata de ses minutes. */
+function part(ligne, minutes) {
+  return { minutes, cents: Math.round((ligne.cents * minutes) / ligne.minutes) };
+}
+
+function deplacer(paye, c, delta, signe) {
+  const l = (paye[c] ??= { minutes: 0, cents: 0 });
+  l.minutes += signe * delta.minutes;
+  l.cents += signe * delta.cents;
+  if (l.minutes === 0 && l.cents === 0) delete paye[c];
+}
+
+/**
+ * Applique les liens EN MÉMOIRE sur une copie des semaines : les heures de férié de la fiche récente passent sur
+ * la semaine ancienne, et autant d'heures de repli payées dans la semaine ancienne passent sur la récente. Le
+ * total d'heures de chaque semaine ne change pas (donc les fenêtres non plus). Rend les liens réellement appliqués.
+ */
+function appliquerLiens(semaines, liens) {
+  const copies = semaines.map((s) => ({ ...s, paye: Object.fromEntries(Object.entries(s.paye).map(([c, l]) => [c, { ...l }])) }));
+  const faits = [];
+  for (const lien of liens) {
+    const rec = semainePortant(copies, lien.recent, lien.catF);
+    const anc = semainePortant(copies, lien.ancien.semaines, lien.repli);
+    if (!rec || !anc || rec.paye[lien.catF].minutes < lien.minutes || anc.paye[lien.repli].minutes < lien.minutes) continue;
+    const pF = part(rec.paye[lien.catF], lien.minutes);
+    const pR = part(anc.paye[lien.repli], lien.minutes);
+    deplacer(rec.paye, lien.catF, pF, -1);
+    deplacer(anc.paye, lien.catF, pF, +1);
+    deplacer(anc.paye, lien.repli, pR, -1);
+    deplacer(rec.paye, lien.repli, pR, +1);
+    faits.push({ ...lien, fiche_recente: rec.semaine });
+  }
+  return { copies, faits };
+}
+
+/**
+ * Remboursement de retenue (S134) : un remboursement de M sur le libellé X, égal à la somme EXACTE des retenues
+ * antérieures de X pas encore régularisées, les marque « régularisées » (lien vers la fiche du remboursement).
+ * Sinon rien ne change (« à vérifier »).
+ */
+function regulariserRetenues(constats) {
+  const retenues = constats.filter((c) => c.type === 'retenue_non_autorisee');
+  const remb = constats.filter((c) => c.type === 'remboursement_retenue').sort((a, b) => a.semaine.localeCompare(b.semaine));
+  for (const r of remb) {
+    const avant = retenues.filter((c) => c.libelle === r.libelle && c.semaine < r.semaine && c.type === 'retenue_non_autorisee');
+    const total = avant.reduce((t, c) => t + versCents(c.montant), 0);
+    if (!avant.length || total !== -versCents(r.montant)) continue;
+    for (const c of avant) {
+      c.type = 'retenue_regularisee';
+      c.regularisee_par = r.semaine;
+    }
+    r.type = 'remboursement_regularise';
+    r.retenues_de = avant.map((c) => c.semaine).sort();
+  }
+}
+
+function rapprocherUneFois(semaines, contexte) {
   const constats = [];
   for (const s of semaines) {
     if (!s.fiche && s.services.length) {
@@ -285,6 +389,38 @@ export function rapprocher(semaines, contexte) {
   }
   const fen = fenetres(semaines, contexte.params, constats).map((w) => analyserFenetre(w, constats));
   return { semaines: semaines.map(resumerSemaine), fenetres: fen, constats };
+}
+
+/**
+ * semaines : [{ semaine, regles, services, du, paye, fiche }] triées.
+ * Retourne { semaines, fenetres, constats }. Les semaines reçues ne sont jamais modifiées.
+ */
+export function rapprocher(semaines, contexte) {
+  let rapport = rapprocherUneFois(semaines, contexte);
+  const { liens, possibles } = chercherRattrapages(rapport);
+  if (liens.length) {
+    const { copies, faits } = appliquerLiens(semaines, liens);
+    // Lien trouvé mais impossible à poser sur une fiche : rien n'est relié, « rattrapage possible ».
+    for (const l of liens.filter((x) => !faits.some((f) => f.ancien === x.ancien))) {
+      possibles.push({ type: 'rattrapage_possible', categorie: l.catF, semaine: l.recent[0], semaines: l.recent, semaines_possibles: [l.ancien.semaines[0]], heures: enHeures(l.minutes), montant: null });
+    }
+    if (faits.length) {
+      // Contrôle du super inscrit sur la fiche : toujours sur les VRAIES lignes de la fiche (1re analyse).
+      const superFiche = rapport.constats.filter((c) => c.type === 'super_incoherent');
+      rapport = rapprocherUneFois(copies, contexte);
+      rapport.constats = [...rapport.constats.filter((c) => c.type !== 'super_incoherent'), ...superFiche];
+      for (const f of faits) {
+        const commun = { categorie: f.catF, heures: enHeures(f.minutes), montant: null, montant_rattrape: f.ancien.montant };
+        rapport.constats.push(
+          { type: 'rattrapage_ferie', ...commun, semaine: f.ancien.semaines[0], semaines: f.ancien.semaines, date: f.ancien.date, rattrape_sur: f.fiche_recente },
+          { type: 'rattrapage_ferie_recu', ...commun, semaine: f.fiche_recente, semaines: [f.fiche_recente], date: f.ancien.date, rattrapage_de: f.ancien.semaines[0] },
+        );
+      }
+    }
+  }
+  rapport.constats.push(...possibles);
+  regulariserRetenues(rapport.constats);
+  return rapport;
 }
 
 const dans = (semaine, du, au) => semaine >= du && semaine <= au;

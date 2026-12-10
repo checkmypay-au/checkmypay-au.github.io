@@ -14,16 +14,33 @@ export function verifierProfil(profil) {
   if (!profil?.regles || !profil?.etat) throw new RegleManquante('profil.regles et profil.etat sont requis');
 }
 
-function lignesPayees(fiche, correspondance) {
+/**
+ * Lignes payées par catégorie. Un libellé absent de la correspondance ne bloque plus le calcul (S134) : la ligne
+ * est mise de côté (hors calcul, hors super) et rendue dans `inconnues`, pour un constat « libellé non reconnu ».
+ */
+function lignesPayees(fiche, correspondance, semaine) {
   const lignes = {};
+  const inconnues = [];
   for (const l of fiche.lignes) {
     const c = correspondance[l.description];
-    if (!c) throw new Error(`Libellé de fiche non reconnu : « ${l.description} » (${fiche.fichier_source})`);
+    if (!c) {
+      inconnues.push({
+        type: 'libelle_non_reconnu',
+        libelle: l.description,
+        semaine,
+        semaines: [semaine],
+        fiche: fiche.fichier_source ?? null,
+        heures: typeof l.heures === 'number' ? l.heures : null,
+        montant_ligne: typeof l.montant === 'number' ? l.montant : null,
+        montant: null,
+      });
+      continue;
+    }
     lignes[c] ??= { minutes: 0, cents: 0 };
     lignes[c].minutes += Math.round(l.heures * 60);
     lignes[c].cents += versCents(l.montant);
   }
-  return lignes;
+  return { lignes, inconnues };
 }
 
 export function analyserAvec({ services, releve, fiches, correspondance, profil, banque }, { reglesAu, params }) {
@@ -58,14 +75,20 @@ export function analyserAvec({ services, releve, fiches, correspondance, profil,
   }
 
   const semaines = [...parSemaine.values()].sort((a, b) => a.semaine.localeCompare(b.semaine));
+  const inconnues = [];
   for (const s of semaines) {
     appliquerHeuresSup(s.services, s.regles);
     appliquerMinimumEngagement(s.services, s.regles);
     s.du = lignesDues(s.services, s.regles);
-    s.paye = s.fiche ? lignesPayees(s.fiche, correspondance) : {};
+    if (s.fiche) {
+      const p = lignesPayees(s.fiche, correspondance, s.semaine);
+      s.paye = p.lignes;
+      inconnues.push(...p.inconnues);
+    } else s.paye = {};
   }
 
   const rapport = rapprocher(semaines, { profil, params, correspondance });
+  rapport.constats.push(...inconnues);
   // Relevé au nouveau format : constats d'heures (réel / badgé / validé), à part des écarts d'argent.
   if (releve) rapport.heures = analyserHeures({ releve, fiches, correspondance, profil }, reglesAu);
   // Montant reçu en banque comparé au net de chaque fiche (fichier banque.csv facultatif).

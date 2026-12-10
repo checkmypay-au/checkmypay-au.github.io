@@ -479,10 +479,15 @@ const plus6 = (iso) => {
  * - Chaque constat est rangé sous la 1re semaine qu'il concerne ; paiement décalé → les 2 semaines en une seule carte.
  * - Semaine non comptée dans le total (ni dans le super) : sans fiche, fiche sans service Humanforce, ou semaine
  *   dont un jour tombe dans un mois absent de la liste Humanforce (`services`, facultatif) : son « écart » ne
- *   viendrait que d'une liste incomplète.
+ *   viendrait que d'une liste incomplète. `jours` (facultatif, S134) : jours couverts par la liste Humanforce ; une
+ *   semaine qui commence avant le premier ou finit après le dernier n'est pas comptée non plus (liste arrêtée en
+ *   cours de semaine : heures inconnues).
  * - Super (écart de super + super mal inscrit sur la fiche) et banque (reçu ≠ net) : à part du salaire.
  */
-export function synthese(rapport, services = null) {
+// Constats qui ne sont que des notes (S134) : un point déjà réglé ; seuls, ils ne rendent pas la semaine « à vérifier ».
+const NOTES = new Set(['rattrapage_ferie', 'rattrapage_ferie_recu', 'retenue_regularisee', 'remboursement_regularise']);
+
+export function synthese(rapport, services = null, jours = null) {
   const semaines = rapport.semaines.map((s) => ({
     semaine: s.semaine,
     avec_fiche: Boolean(s.fiche),
@@ -514,18 +519,28 @@ export function synthese(rapport, services = null) {
   }
   semaines.sort((a, b) => a.semaine.localeCompare(b.semaine));
   const mois = services ? new Set(services.map((s) => s.date.slice(0, 7))) : null;
+  const couverts = (jours ?? []).filter(Boolean).sort();
+  const premierJour = couverts[0] ?? null;
+  const dernierJour = couverts.at(-1) ?? null;
   let superCents = 0;
   let banqueCents = 0;
   for (const s of semaines) {
     const fin = plus6(s.semaine_fin ?? s.semaine);
-    const horsListe = mois && mois.size > 0 && (!mois.has(s.semaine.slice(0, 7)) || !mois.has(fin.slice(0, 7)));
+    const horsListe = (mois && mois.size > 0 && (!mois.has(s.semaine.slice(0, 7)) || !mois.has(fin.slice(0, 7))))
+      || (premierJour !== null && (s.semaine < premierJour || fin > dernierJour));
     if (!s.avec_fiche) s.etat = 'sans_fiche';
     else if (s.constats.some((c) => c.type === 'fiche_sans_heures')) s.etat = 'sans_heures';
     else if (horsListe) s.etat = 'liste_incomplete';
     else if (s.ecart_cents !== 0) s.etat = 'ecart';
-    else if (s.constats.length) s.etat = 'a_verifier';
+    else if (s.constats.some((c) => !NOTES.has(c.type))) s.etat = 'a_verifier';
     else s.etat = 'ok';
     s.comptee = !['sans_fiche', 'sans_heures', 'liste_incomplete'].includes(s.etat);
+    // Ligne de fiche non reconnue (S134) : son montant manque au calcul ; la semaine n'entre ni dans le total ni
+    // dans le super (jamais un faux montant), elle reste « à vérifier ».
+    if (s.comptee && s.constats.some((c) => c.type === 'libelle_non_reconnu')) {
+      s.etat = 'a_verifier';
+      s.comptee = false;
+    }
     for (const c of s.constats) {
       if (typeof c.montant !== 'number') continue;
       if (c.type === 'banque_differente_net') banqueCents += enCents(c.montant);
@@ -628,6 +643,28 @@ export function phrase(c, langue) {
         : `Deduction "${c.libelle}" of ${m} with no known written agreement: ask about it.`;
     case 'remboursement_retenue':
       return fr ? `Remboursement « ${c.libelle} » de ${m} sur la fiche.` : `Refund "${c.libelle}" of ${m} on the pay slip.`;
+    case 'retenue_regularisee':
+      return fr ? `Retenue « ${c.libelle} » de ${m} : remboursée sur la fiche du ${dateCourte(c.regularisee_par)}.`
+        : `Deduction "${c.libelle}" of ${m}: refunded on the pay slip of ${dateCourte(c.regularisee_par)}.`;
+    case 'remboursement_regularise':
+      return fr ? `Remboursement « ${c.libelle} » de ${m} : il rend les retenues des fiches du ${c.retenues_de.map(dateCourte).join(', ')}.`
+        : `Refund "${c.libelle}" of ${m}: it pays back the deductions of the pay slips of ${c.retenues_de.map(dateCourte).join(', ')}.`;
+    case 'rattrapage_ferie': {
+      const mr = dollars(Math.abs(c.montant_rattrape ?? 0), langue);
+      return fr ? `Jour férié${leJour(c.date, langue)} : ${h} payées au taux normal (${mr} manquants), rattrapé sur la fiche du ${dateCourte(c.rattrape_sur)}.`
+        : `Public holiday${leJour(c.date, langue)}: ${h} paid at the normal rate (${mr} missing), made up on the pay slip of ${dateCourte(c.rattrape_sur)}.`;
+    }
+    case 'rattrapage_ferie_recu':
+      return fr ? `${h} de ${cat} sur cette fiche : rattrapage du jour férié${leJour(c.date, langue)}.`
+        : `${h} of ${cat} on this pay slip: make-up for the public holiday${leJour(c.date, langue)}.`;
+    case 'rattrapage_possible':
+      return fr ? `${h} de ${cat} payées sans jour férié cette semaine : rattrapage possible d'une semaine plus ancienne, à vérifier.`
+        : `${h} of ${cat} paid with no public holiday this week: possibly a make-up for an earlier week, to be checked.`;
+    case 'libelle_non_reconnu': {
+      const ml = typeof c.montant_ligne === 'number' ? ` (${dollars(Math.abs(c.montant_ligne), langue)})` : '';
+      return fr ? `Ligne non reconnue « ${c.libelle} »${ml} : pas comptée dans le calcul, à vérifier.`
+        : `Unknown line "${c.libelle}"${ml}: not counted in the check, to be checked.`;
+    }
     case 'brut_incoherent':
       return fr ? `Le total brut de la fiche ne correspond pas à la somme des lignes (écart ${m}).`
         : `The pay slip gross total does not match the sum of its lines (gap ${m}).`;
@@ -678,7 +715,7 @@ export function etatSemaine(s, langue) {
     case 'sans_fiche': return fr ? 'Pas de fiche' : 'No pay slip';
     case 'a_verifier': return fr ? 'À vérifier' : 'To check';
     case 'sans_heures': return fr ? 'Aucun service Humanforce : non comptée' : 'No Humanforce shift: not counted';
-    case 'liste_incomplete': return fr ? 'Liste Humanforce incomplète : non comptée' : 'Humanforce list incomplete: not counted';
+    case 'liste_incomplete': return fr ? 'Liste d’heures incomplète, à vérifier : non comptée' : 'Hours list incomplete, to be checked: not counted';
     default: {
       const m = argent(Math.abs(s.ecart_cents), langue);
       if (s.ecart_cents > 0) return fr ? `Écart de ${m} (manquant)` : `Gap of ${m} (underpaid)`;
@@ -815,7 +852,7 @@ export function verdict(syn, { refusees = [], alertes = 0 } = {}, langue) {
 }
 
 /** Version de la page, envoyée avec l'avis (cycle 6b) ; même numéro que le début de VERSION dans sw.js (testé). */
-export const VERSION_PAGE = '1.2.1';
+export const VERSION_PAGE = '1.3';
 
 /**
  * Champs de l'avis réellement envoyés (cycle 6b) : SEULEMENT les trois réponses de la personne, la langue et la
